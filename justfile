@@ -17,7 +17,7 @@ namespace := "opensoftwarefactory"
 export DOCKER_HOST := "unix://" + env_var("HOME") + "/.colima/default/docker.sock"
 mlx_lm := "mlx-lm==0.32.2"
 mlx_models_dir := env_var_or_default("MLX_MODELS_DIR", "/Volumes/Mamun_20250920/huggingface/models")
-mlx_servers := "qwen3.8-27b=8090=Qwen3.8-27B-8bit qwen3.6-35b-a3b=8091=Qwen3.6-35B-A3B-4bit"
+mlx_servers := "qwen3.8-27b=8190=Qwen3.8-27B-8bit qwen3.6-35b-a3b=8191=Qwen3.6-35B-A3B-4bit"
 mlx_run := "scratch/mlx"
 
 # Default recipe: show available commands.
