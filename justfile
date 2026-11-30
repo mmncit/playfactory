@@ -15,6 +15,10 @@ cluster := "opensoftwarefactory"
 context := "kind-" + cluster
 namespace := "opensoftwarefactory"
 export DOCKER_HOST := "unix://" + env_var("HOME") + "/.colima/default/docker.sock"
+mlx_lm := "mlx-lm==0.32.2"
+mlx_models_dir := env_var_or_default("MLX_MODELS_DIR", "/Volumes/Mamun_20250920/huggingface/models")
+mlx_servers := "qwen3.8-27b=8090=Qwen3.8-27B-8bit qwen3.6-35b-a3b=8091=Qwen3.6-35B-A3B-4bit"
+mlx_run := "scratch/mlx"
 
 # Default recipe: show available commands.
 _default:
@@ -210,6 +214,8 @@ help:
     @printf "\033[0;33mRun & Pipeline:\033[0m\n"
     @printf "  %-38s %s\n" "just start" "Bring the factory up: run init, cluster-create, build and deploy as needed"
     @printf "  %-38s %s\n" "just stop" "Stop the project cluster and all its services"
+    @printf "  %-38s %s\n" "just mlx-start [names]" "Start the MLX model servers the LLM gateway routes to"
+    @printf "  %-38s %s\n" "just mlx-stop" "Stop the MLX model servers"
     @printf "  %-38s %s\n" "just build" "Build all local images"
     @printf "  %-38s %s\n" "just deploy" "Deploy existing images to the running cluster"
     @printf "  %-38s %s\n" "just update-ui" "Build and deploy only the factory UI"
@@ -301,6 +307,90 @@ stop:
     nodes=$(docker ps -q --filter label=io.x-k8s.kind.cluster={{cluster}})
     if [ -n "$nodes" ]; then docker stop $nodes >/dev/null; fi
     printf "\033[0;32m✓ Project cluster and all its services stopped; data retained\033[0m\n"
+    echo ""
+
+# Start the MLX model servers the LLM gateway routes to, or only the named ones.
+mlx-start *names:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo ""
+    trap 'printf "\033[0;31m✗ mlx-start failed\033[0m\n" >&2' ERR
+    printf "\033[0;34m=== Starting the MLX model servers ===\033[0m\n"
+    known=" "
+    for entry in {{mlx_servers}}; do known+="${entry%%=*} "; done
+    for name in {{names}}; do
+        if [[ "$known" != *" $name "* ]]; then
+            printf "  \033[0;31m✗\033[0m %s is not one of:%s\n" "$name" "$known" >&2
+            exit 1
+        fi
+    done
+    uv tool install --quiet "{{mlx_lm}}"
+    server="$(uv tool dir --bin)/mlx_lm.server"
+    mkdir -p {{mlx_run}}
+    for entry in {{mlx_servers}}; do
+        IFS== read -r name port dir <<< "$entry"
+        if [ -n "{{names}}" ] && [[ " {{names}} " != *" $name "* ]]; then continue; fi
+        pidfile="{{mlx_run}}/$name.pid"
+        log="{{mlx_run}}/$name.log"
+        model="{{mlx_models_dir}}/$dir"
+        if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+            printf "  \033[0;32m✓\033[0m %s already running on port %s\n" "$name" "$port"
+            continue
+        fi
+        if [ ! -f "$model/config.json" ]; then
+            printf "  \033[0;31m✗\033[0m %s: no model at %s; is the disk mounted?\n" "$name" "$model" >&2
+            exit 1
+        fi
+        if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+            printf "  \033[0;31m✗\033[0m %s: port %s is already in use\n" "$name" "$port" >&2
+            exit 1
+        fi
+        nohup "$server" --model "$model" --host 127.0.0.1 --port "$port" --max-tokens 32768 >"$log" 2>&1 &
+        echo $! > "$pidfile"
+        printf "  %s loading on port %s\n" "$name" "$port"
+        for _ in $(seq 1 600); do
+            if curl -sf "http://127.0.0.1:$port/health" >/dev/null; then break; fi
+            if ! kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+                rm -f "$pidfile"
+                tail -n 20 "$log" >&2
+                printf "  \033[0;31m✗\033[0m %s exited while loading; log: %s\n" "$name" "$log" >&2
+                exit 1
+            fi
+            sleep 1
+        done
+        if ! curl -sf "http://127.0.0.1:$port/health" >/dev/null; then
+            printf "  \033[0;31m✗\033[0m %s did not answer within 10 minutes; log: %s\n" "$name" "$log" >&2
+            exit 1
+        fi
+        printf "  \033[0;32m✓\033[0m %s ready on port %s\n" "$name" "$port"
+    done
+    printf "\033[0;32m✓ MLX model servers running\033[0m\n"
+    echo ""
+
+# Stop the MLX model servers started by mlx-start.
+mlx-stop:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo ""
+    trap 'printf "\033[0;31m✗ mlx-stop failed\033[0m\n" >&2' ERR
+    printf "\033[0;34m=== Stopping the MLX model servers ===\033[0m\n"
+    for entry in {{mlx_servers}}; do
+        name="${entry%%=*}"
+        pidfile="{{mlx_run}}/$name.pid"
+        if [ ! -f "$pidfile" ]; then continue; fi
+        pid="$(cat "$pidfile")"
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid"
+            for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+            if kill -0 "$pid" 2>/dev/null; then
+                printf "  \033[0;31m✗\033[0m %s (pid %s) did not stop\n" "$name" "$pid" >&2
+                exit 1
+            fi
+        fi
+        rm -f "$pidfile"
+        printf "  \033[0;32m✓\033[0m %s stopped\n" "$name"
+    done
+    printf "\033[0;32m✓ MLX model servers stopped\033[0m\n"
     echo ""
 
 # Publish optional ignored local seeds; no seed payload is built into an image.
